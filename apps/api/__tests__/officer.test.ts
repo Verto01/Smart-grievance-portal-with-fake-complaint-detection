@@ -21,12 +21,17 @@ const TEST_ENV = {
   SSE_TICKET_SECRET: 'test-sse-ticket-secret-12345678',
 };
 
-async function loginAsOfficer(email = 'officer@test.com'): Promise<{ cookies: string[]; user: any }> {
+async function loginAsOfficer(
+  email = 'officer@test.com',
+  role: Role = Role.OFFICER,
+  departmentId?: Types.ObjectId,
+): Promise<{ cookies: string[]; user: any }> {
   const user = await User.create({
     name: 'Officer One',
     email,
     passwordHash: '$argon2id$fake',
-    role: Role.OFFICER,
+    role,
+    departmentId,
   });
 
   const accessToken = jwt.sign(
@@ -168,5 +173,136 @@ describe('Complaint ID validation', () => {
 
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe('VALIDATION');
+  });
+});
+describe('Complaint management authorization', () => {
+  it.each([
+    ['status', Role.OFFICER],
+    ['resolve', Role.OFFICER],
+    ['status', Role.DEPT_ADMIN],
+    ['resolve', Role.DEPT_ADMIN],
+  ] as const)(
+    'denies unauthorized %s requests from %s',
+    async (endpoint, role) => {
+      const { cookies } = await loginAsOfficer(
+        'unauthorized@test.com',
+        role,
+        new Types.ObjectId(),
+      );
+
+      const complaint = await Complaint.create({
+        publicId: 'NS-AUTH-001',
+        reporterId: new Types.ObjectId(),
+        title: 'Unauthorized resolution test',
+        location: {
+          type: 'Point',
+          coordinates: [76.7794, 30.7333],
+        },
+        status: ComplaintStatus.IN_PROGRESS,
+        assigneeId: new Types.ObjectId(),
+        departmentId: new Types.ObjectId(),
+        idempotencyKey: 'auth-test-1',
+      });
+
+      const res = await request(app)
+        .post(`/complaints/${complaint._id}/${endpoint}`)
+        .set('Cookie', cookies)
+        .send(
+          endpoint === 'status'
+            ? { status: ComplaintStatus.RESOLVED }
+            : {
+                mediaKey: 'resolution.jpg',
+                location: {
+                  lat: 30.7335,
+                  lng: 76.7796,
+                },
+              },
+        );
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+
+      const updated = await Complaint.findById(complaint._id);
+
+      expect(updated!.status).toBe(ComplaintStatus.IN_PROGRESS);
+      expect(updated!.media).toHaveLength(0);
+    },
+  );
+
+  it('allows an administrator from the same department to resolve', async () => {
+    const departmentId = new Types.ObjectId();
+
+    const { cookies } = await loginAsOfficer(
+      'admin@test.com',
+      Role.DEPT_ADMIN,
+      departmentId,
+    );
+
+    const complaint = await Complaint.create({
+      publicId: 'NS-AUTH-002',
+      reporterId: new Types.ObjectId(),
+      title: 'Department resolution test',
+      location: {
+        type: 'Point',
+        coordinates: [76.7794, 30.7333],
+      },
+      status: ComplaintStatus.IN_PROGRESS,
+      assigneeId: new Types.ObjectId(),
+      departmentId,
+      idempotencyKey: 'auth-test-2',
+    });
+
+    const res = await request(app)
+      .post(`/complaints/${complaint._id}/resolve`)
+      .set('Cookie', cookies)
+      .send({
+        mediaKey: 'resolution.jpg',
+        location: {
+          lat: 30.7335,
+          lng: 76.7796,
+        },
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.complaint.status).toBe(
+      ComplaintStatus.RESOLVED,
+    );
+  });
+
+  it('denies resolution by an unassigned officer', async () => {
+    const departmentId = new Types.ObjectId();
+
+    const { cookies } = await loginAsOfficer(
+      'unassigned@test.com',
+      Role.OFFICER,
+      departmentId,
+    );
+
+    const complaint = await Complaint.create({
+      publicId: 'NS-AUTH-003',
+      reporterId: new Types.ObjectId(),
+      title: 'Unassigned resolution test',
+      location: {
+        type: 'Point',
+        coordinates: [76.7794, 30.7333],
+      },
+      status: ComplaintStatus.IN_PROGRESS,
+      departmentId,
+      idempotencyKey: 'auth-test-3',
+    });
+
+    const res = await request(app)
+      .post(`/complaints/${complaint._id}/resolve`)
+      .set('Cookie', cookies)
+      .send({
+        mediaKey: 'resolution.jpg',
+        location: {
+          lat: 30.7335,
+          lng: 76.7796,
+        },
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('FORBIDDEN');
   });
 });
