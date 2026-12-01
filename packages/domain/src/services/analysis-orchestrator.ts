@@ -74,43 +74,35 @@ async function saveProgress(
 }
 
 /**
- * Run the full analysis pipeline for a complaint.
- * Resumes from the last completed stage on retry.
+  * Interrupted analyses are safely referred to manual review.
  */
 export async function runAnalysis(
   complaintId: string,
   config: OrchestratorConfig,
 ): Promise<void> {
   const complaint = await Complaint.findById(complaintId);
-  if (!complaint) throw new Error(`Complaint ${complaintId} not found`);
 
-  // Transition to ANALYZING if still SUBMITTED
-  if (complaint.status === ComplaintStatus.SUBMITTED) {
-    await Complaint.updateOne(
-      { _id: complaintId },
-      {
-        $set: {
-          status: ComplaintStatus.ANALYZING,
-          'analysis.startedAt': new Date(),
-        },
-        $push: {
-          statusHistory: {
-            from: ComplaintStatus.SUBMITTED,
-            to: ComplaintStatus.ANALYZING,
-            by: complaint.reporterId,
-            at: new Date(),
-            note: 'Analysis pipeline started',
-          },
-        },
-      },
-    );
+  if (!complaint) {
+    throw new Error(`Complaint ${complaintId} not found`);
   }
 
-  // Determine starting stage
   let currentStage = complaint.analysis?.stage;
-  let stage = currentStage ? nextStage(currentStage) : AnalysisStage.INGEST;
 
-  // Context shared across stages
+  // Completed analyses must not be processed again.
+  if (currentStage === AnalysisStage.DONE) {
+    return;
+  }
+
+  // Do not reprocess complaints that have already left analysis.
+  if (
+    complaint.status !== ComplaintStatus.SUBMITTED &&
+    complaint.status !== ComplaintStatus.ANALYZING
+  ) {
+    return;
+  }
+
+  let stage: AnalysisStage | null = AnalysisStage.INGEST;
+
   const ctx: AnalysisContext = {
     complaintId,
     imageBuffers: [],
@@ -122,45 +114,121 @@ export async function runAnalysis(
   };
 
   try {
+    // Recover previously failed records without marking them DONE.
+    if (currentStage === AnalysisStage.FAILED) {
+      throw new Error('Previous analysis failed - manual review required');
+    }
+
+    // Earlier stages depend on context that is not fully persisted.
+    // Do not resume with incomplete evidence.
+    if (currentStage) {
+      throw new Error(
+        `Interrupted analysis at ${currentStage} - manual review required`,
+      );
+    }
+
+    if (complaint.status === ComplaintStatus.SUBMITTED) {
+      await Complaint.updateOne(
+        { _id: complaintId },
+        {
+          $set: {
+            status: ComplaintStatus.ANALYZING,
+            'analysis.startedAt': new Date(),
+          },
+          $push: {
+            statusHistory: {
+              from: ComplaintStatus.SUBMITTED,
+              to: ComplaintStatus.ANALYZING,
+              by: complaint.reporterId,
+              at: new Date(),
+              note: 'Analysis pipeline started',
+            },
+          },
+        },
+      );
+    }
+
     while (stage) {
       await runStage(stage, complaint, ctx, config);
       await saveProgress(complaintId, stage);
+
       currentStage = stage;
       stage = nextStage(stage);
     }
 
-    // Mark as done
     await saveProgress(complaintId, AnalysisStage.DONE, {
       finishedAt: new Date(),
     });
   } catch (err) {
-    // Mark as failed and create a review task
-    await saveProgress(complaintId, AnalysisStage.FAILED, {
-      finishedAt: new Date(),
-    });
+    const message =
+      err instanceof Error ? err.message : String(err);
 
-    await ReviewTask.create({
-      complaintId,
-      reason: `Analysis failed at stage ${currentStage ?? 'INIT'}: ${err instanceof Error ? err.message : 'Unknown error'}`,
-      evidence: { error: err instanceof Error ? err.message : String(err) },
-      status: 'pending',
-    });
-
-    // Route manually if we got far enough
     const fresh = await Complaint.findById(complaintId);
-    if (fresh && fresh.status === ComplaintStatus.ANALYZING) {
-      await Complaint.updateOne(
-        { _id: complaintId },
+
+    if (!fresh) {
+      throw err;
+    }
+
+    const isActive =
+      fresh.status === ComplaintStatus.SUBMITTED ||
+      fresh.status === ComplaintStatus.ANALYZING;
+
+    if (
+      isActive ||
+      fresh.status === ComplaintStatus.NEEDS_REVIEW
+    ) {
+      // Preserve an existing pending review task.
+      await ReviewTask.updateOne(
         {
-          $set: { status: ComplaintStatus.NEEDS_REVIEW },
+          complaintId: fresh._id,
+          status: 'pending',
+        },
+        {
+          $setOnInsert: {
+            complaintId: fresh._id,
+            reason: `Analysis failed: ${message}`,
+            evidence: {
+              error: message,
+              lastCompletedStage: currentStage ?? 'INIT',
+            },
+            status: 'pending',
+          },
+        },
+        { upsert: true },
+      );
+    }
+
+    if (isActive) {
+      await Complaint.updateOne(
+        {
+          _id: complaintId,
+          status: fresh.status,
+        },
+        {
+          $set: {
+            status: ComplaintStatus.NEEDS_REVIEW,
+            'analysis.stage': AnalysisStage.FAILED,
+            'analysis.finishedAt': new Date(),
+          },
           $push: {
             statusHistory: {
-              from: ComplaintStatus.ANALYZING,
+              from: fresh.status,
               to: ComplaintStatus.NEEDS_REVIEW,
-              by: complaint.reporterId,
+              by: fresh.reporterId,
               at: new Date(),
               note: 'Analysis failed - sent to manual review',
             },
+          },
+        },
+      );
+    } else {
+      // Preserve complaint decisions already made by the pipeline.
+      await Complaint.updateOne(
+        { _id: complaintId, status: fresh.status },
+        {
+          $set: {
+            'analysis.stage': AnalysisStage.FAILED,
+            'analysis.finishedAt': new Date(),
           },
         },
       );
@@ -576,15 +644,24 @@ async function stageRouting(
     if (ctx.trustResult?.verdict === 'REVIEW') reasons.push('Trust score requires review');
     if (ctx.trustResult?.verdict === 'REVIEW_HIGH') reasons.push('Trust score critically low');
 
-    await ReviewTask.create({
+   await ReviewTask.updateOne(
+  {
+    complaintId: complaint._id,
+    status: 'pending',
+  },
+  {
+    $setOnInsert: {
       complaintId: complaint._id,
-      reason: reasons.join('; '),
+      reason: reasons.join('; ') || 'Manual review required',
       evidence: {
         trustScore: ctx.trustResult?.score,
         trustSignals: ctx.trustResult?.signals,
         vlmConfidence: ctx.vlmResult?.confidence,
       },
       status: 'pending',
-    });
+    },
+  },
+  { upsert: true },
+);
   }
 }

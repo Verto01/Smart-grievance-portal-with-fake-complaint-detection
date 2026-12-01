@@ -108,3 +108,127 @@ describe('Analysis review task creation', () => {
     expect(updated!.status).toBe(ComplaintStatus.NEEDS_REVIEW);
   });
 });
+describe('Analysis recovery protection', () => {
+  it('does not mark failed analysis as DONE on retry', async () => {
+    const complaint = await createTestComplaint();
+    const id = complaint._id.toString();
+
+    vi.spyOn(Complaint, 'updateOne').mockImplementationOnce(() => {
+      throw new Error('Simulated analysis failure');
+    });
+
+    await expect(
+      runAnalysis(id, config),
+    ).rejects.toThrow('Simulated analysis failure');
+
+    await runAnalysis(id, config);
+
+    const updated = await Complaint.findById(id);
+
+    expect(updated!.analysis?.stage).toBe(AnalysisStage.FAILED);
+    expect(updated!.status).toBe(ComplaintStatus.NEEDS_REVIEW);
+
+    expect(
+      await ReviewTask.countDocuments({
+        complaintId: complaint._id,
+        status: 'pending',
+      }),
+    ).toBe(1);
+  });
+
+  it('does not reprocess a completed analysis', async () => {
+    const complaint = await createTestComplaint();
+    const id = complaint._id.toString();
+
+    await runAnalysis(id, config);
+
+    const original = await Complaint.findById(id);
+
+    expect(original!.analysis?.stage).toBe(AnalysisStage.DONE);
+
+    const updateSpy = vi.spyOn(Complaint, 'updateOne');
+
+    await runAnalysis(id, config);
+
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    const updated = await Complaint.findById(id);
+
+    expect(updated!.analysis?.stage).toBe(AnalysisStage.DONE);
+
+    expect(
+      await ReviewTask.countDocuments({
+        complaintId: complaint._id,
+      }),
+    ).toBe(1);
+  });
+
+  it('sends interrupted analysis to manual review without duplicating tasks', async () => {
+    const complaint = await createTestComplaint();
+    const id = complaint._id.toString();
+
+    await Complaint.updateOne(
+      { _id: id },
+      {
+        $set: {
+          'analysis.stage': AnalysisStage.FINGERPRINT,
+        },
+      },
+    );
+
+    const existingTask = await ReviewTask.create({
+      complaintId: complaint._id,
+      reason: 'Existing review task',
+      status: 'pending',
+    });
+
+    await expect(
+      runAnalysis(id, config),
+    ).rejects.toThrow('Interrupted analysis');
+
+    const updated = await Complaint.findById(id);
+
+    expect(updated!.status).toBe(ComplaintStatus.NEEDS_REVIEW);
+    expect(updated!.analysis?.stage).toBe(AnalysisStage.FAILED);
+
+    const tasks = await ReviewTask.find({
+      complaintId: complaint._id,
+    });
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]!._id.toString()).toBe(
+      existingTask._id.toString(),
+    );
+    expect(tasks[0]!.reason).toBe('Existing review task');
+  });
+
+  it('recovers a failed complaint still stuck in ANALYZING', async () => {
+    const complaint = await createTestComplaint();
+    const id = complaint._id.toString();
+
+    await Complaint.updateOne(
+      { _id: id },
+      {
+        $set: {
+          'analysis.stage': AnalysisStage.FAILED,
+        },
+      },
+    );
+
+    await expect(
+      runAnalysis(id, config),
+    ).rejects.toThrow('Previous analysis failed');
+
+    const updated = await Complaint.findById(id);
+
+    expect(updated!.status).toBe(ComplaintStatus.NEEDS_REVIEW);
+    expect(updated!.analysis?.stage).toBe(AnalysisStage.FAILED);
+
+    expect(
+      await ReviewTask.countDocuments({
+        complaintId: complaint._id,
+        status: 'pending',
+      }),
+    ).toBe(1);
+  });
+});
