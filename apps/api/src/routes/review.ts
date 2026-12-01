@@ -66,6 +66,15 @@ reviewRouter.post('/admin/review-tasks/:id/decide', ...reviewerAuth, async (req:
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Review task not found' } });
     return;
   }
+    if (task.status !== 'pending') {
+    res.status(409).json({
+      error: {
+        code: 'CONFLICT',
+        message: 'This review task has already been resolved',
+      },
+    });
+    return;
+  }
 
   const complaint = await Complaint.findById(task.complaintId);
   if (!complaint) {
