@@ -25,6 +25,8 @@ export interface OrchestratorConfig {
   embedder: ImageEmbedder;
   dupRadiusM: number;
   dupWindowDays: number;
+  dupHigh: number;
+  dupGrey: number;
 }
 
 const STAGE_ORDER: AnalysisStage[] = [
@@ -517,12 +519,16 @@ async function stageDuplicates(
   const freshComplaint = await Complaint.findById(complaint._id).select('+media.embedding');
   if (!freshComplaint) return;
 
-  const scores = scoreCandidates(
-    freshComplaint,
-    candidates,
-    0, // Text sim computed per-candidate below
-    { dupHigh: config.dupRadiusM > 0 ? 0.82 : 0.82, dupGrey: 0.65, radiusM: config.dupRadiusM },
-  );
+const scores = scoreCandidates(
+  freshComplaint,
+  candidates,
+  0,
+  {
+    dupHigh: config.dupHigh,
+    dupGrey: config.dupGrey,
+    radiusM: config.dupRadiusM,
+  },
+);
 
   const best = scores[0];
 

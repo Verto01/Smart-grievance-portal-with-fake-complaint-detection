@@ -28,6 +28,8 @@ const config = {
   embedder: new StubEmbedder(),
   dupRadiusM: 150,
   dupWindowDays: 30,
+  dupHigh: 0.82,
+  dupGrey: 0.65,
 };
 
 beforeAll(async () => {
@@ -231,4 +233,69 @@ describe('Analysis recovery protection', () => {
       }),
     ).toBe(1);
   });
+});
+
+describe('Configurable duplicate thresholds', () => {
+  it.each([
+    {
+      dupHigh: 0.90,
+      dupGrey: 0.10,
+      expected: 'GREY',
+    },
+    {
+      dupHigh: 0.10,
+      dupGrey: 0.05,
+      expected: 'HIGH',
+    },
+  ])(
+    'uses configured thresholds to produce $expected',
+    async ({ dupHigh, dupGrey, expected }) => {
+      const complaint = await createTestComplaint();
+
+      const candidate = await Complaint.create({
+        publicId: 'NS-DUP-CANDIDATE',
+        reporterId: new Types.ObjectId(),
+        title: 'Existing road complaint',
+        location: {
+          type: 'Point',
+          coordinates: [76.7794, 30.7333],
+        },
+        status: ComplaintStatus.ROUTED,
+        idempotencyKey: 'duplicate-candidate-key',
+        media: [],
+      });
+
+      await runAnalysis(complaint._id.toString(), {
+        ...config,
+        dupHigh,
+        dupGrey,
+      });
+
+      const updated = await Complaint.findById(
+        complaint._id,
+      );
+
+      expect(updated!.analysis?.dup?.verdict).toBe(
+        expected,
+      );
+
+      const updatedCandidate = await Complaint.findById(
+        candidate._id,
+      );
+
+      if (expected === 'HIGH') {
+        expect(updated!.status).toBe(
+          ComplaintStatus.LINKED_DUPLICATE,
+        );
+
+        expect(updatedCandidate!.clusterSize).toBe(1);
+      } else {
+        expect(updated!.status).not.toBe(
+          ComplaintStatus.LINKED_DUPLICATE,
+        );
+
+        expect(updatedCandidate!.clusterSize).toBe(0);
+      }
+    },
+  );
 });
