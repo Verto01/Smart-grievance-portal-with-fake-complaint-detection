@@ -143,7 +143,7 @@ export async function runAnalysis(
       complaintId,
       reason: `Analysis failed at stage ${currentStage ?? 'INIT'}: ${err instanceof Error ? err.message : 'Unknown error'}`,
       evidence: { error: err instanceof Error ? err.message : String(err) },
-      status: 'PENDING',
+      status: 'pending',
     });
 
     // Route manually if we got far enough
@@ -584,7 +584,7 @@ async function stageRouting(
         trustSignals: ctx.trustResult?.signals,
         vlmConfidence: ctx.vlmResult?.confidence,
       },
-      status: 'PENDING',
+      status: 'pending',
     });
   }
 }
