@@ -142,3 +142,31 @@ describe('Officer endpoints', () => {
     expect(nearRes.body.complaint.status).toBe(ComplaintStatus.RESOLVED);
   });
 });
+describe('Complaint ID validation', () => {
+  it('rejects an invalid complaint ID for status updates', async () => {
+    const { cookies } = await loginAsOfficer();
+
+    const res = await request(app)
+      .post('/complaints/invalid-id/status')
+      .set('Cookie', cookies)
+      .send({ status: ComplaintStatus.IN_PROGRESS });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('VALIDATION');
+  });
+
+  it('rejects an invalid complaint ID for resolution', async () => {
+    const { cookies } = await loginAsOfficer();
+
+    const res = await request(app)
+      .post('/complaints/invalid-id/resolve')
+      .set('Cookie', cookies)
+      .send({
+        mediaKey: 'resolution.jpg',
+        location: { lat: 30.7335, lng: 76.7796 },
+      });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('VALIDATION');
+  });
+});

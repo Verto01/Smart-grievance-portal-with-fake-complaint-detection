@@ -57,7 +57,29 @@ export function createApp(options: { clientOrigin: string; logLevel?: string }) 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const requestId = ((req as unknown as Record<string, unknown>)['id'] as string) ?? 'unknown';
+if (err instanceof Error && 'type' in err) {
+  if (err.type === 'entity.parse.failed') {
+    res.status(400).json({
+      error: {
+        code: 'BAD_REQUEST',
+        message: 'Invalid JSON request body',
+        requestId,
+      },
+    });
+    return;
+  }
 
+  if (err.type === 'entity.too.large') {
+    res.status(413).json({
+      error: {
+        code: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the allowed size',
+        requestId,
+      },
+    });
+    return;
+  }
+}
     if (err instanceof AppError) {
       res.status(err.statusCode).json({
         error: {

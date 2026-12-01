@@ -10,6 +10,10 @@ import {
 import { parseCookies, requireAuth, requireRole } from '../middleware/auth';
 
 export const officerRouter = Router();
+const complaintIdSchema = z.string().regex(
+  /^[a-fA-F0-9]{24}$/,
+  'Invalid complaint ID',
+);
 
 const officerAuth = [
   parseCookies,
@@ -62,7 +66,6 @@ officerRouter.get('/officer/queue', ...staffReadAuth, async (req: Request, res: 
 
   res.json({ complaints });
 });
-
 /**
  * POST /complaints/:id/status
  * Transition complaint status with an optional note.
@@ -74,7 +77,8 @@ const statusTransitionSchema = z.object({
 
 officerRouter.post('/complaints/:id/status', ...officerAuth, async (req: Request, res: Response) => {
   const { status, note } = statusTransitionSchema.parse(req.body);
-  const complaint = await Complaint.findById(req.params.id);
+  const complaintId = complaintIdSchema.parse(req.params.id);
+const complaint = await Complaint.findById(complaintId);
 
   if (!complaint) {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Complaint not found' } });
@@ -129,7 +133,8 @@ const RESOLVE_RADIUS_M = 200; // default 200 meters
 
 officerRouter.post('/complaints/:id/resolve', ...officerAuth, async (req: Request, res: Response) => {
   const { mediaKey, location, note } = resolveSchema.parse(req.body);
-  const complaint = await Complaint.findById(req.params.id);
+  const complaintId = complaintIdSchema.parse(req.params.id);
+const complaint = await Complaint.findById(complaintId);
 
   if (!complaint) {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Complaint not found' } });
