@@ -280,3 +280,140 @@ describe('Analysis background worker', () => {
     ).toBe(false);
   });
 });
+describe('Worker integration and recovery', () => {
+  it('repairs missing analysis events without creating duplicates', async () => {
+    const { complaint, event } = await createJob();
+
+    await OutboxEvent.deleteOne({ _id: event._id });
+
+    expect(await repairMissingAnalysisEvents()).toBe(1);
+    expect(await repairMissingAnalysisEvents()).toBe(0);
+
+    expect(
+      await OutboxEvent.countDocuments({
+        type: 'COMPLAINT_CREATED',
+        complaintId: complaint._id,
+      }),
+    ).toBe(1);
+
+    await processNextAnalysis(config);
+
+    const updated = await Complaint.findById(
+      complaint._id,
+    );
+
+    expect(updated!.analysis?.stage)
+      .toBe(AnalysisStage.DONE);
+  });
+
+  it('allows controlled recovery of an abandoned event', async () => {
+    const { complaint, event } = await createJob();
+
+    await OutboxEvent.updateOne(
+      { _id: event._id },
+      {
+        $set: {
+          status: 'processing',
+          attempts: 2,
+          claimedAt: new Date(0),
+        },
+      },
+    );
+
+    await Complaint.updateOne(
+      { _id: complaint._id },
+      {
+        $set: {
+          status: ComplaintStatus.ANALYZING,
+          'analysis.stage': AnalysisStage.FINGERPRINT,
+        },
+      },
+    );
+
+    expect(
+      await recoverAnalysisEvent(event._id.toString()),
+    ).toBe(true);
+
+    await processNextAnalysis(config);
+
+    const updated = await OutboxEvent.findById(
+      event._id,
+    );
+
+    const updatedComplaint = await Complaint.findById(
+      complaint._id,
+    );
+
+    expect(updated!.status).toBe('dispatched');
+
+    expect(updatedComplaint!.analysis?.stage)
+      .toBe(AnalysisStage.FAILED);
+
+    expect(updatedComplaint!.status)
+      .toBe(ComplaintStatus.NEEDS_REVIEW);
+
+    expect(
+      await ReviewTask.countDocuments({
+        complaintId: complaint._id,
+        status: 'pending',
+      }),
+    ).toBe(1);
+  });
+
+  it('repairs a missing manual review task', async () => {
+    const { complaint, event } = await createJob();
+
+    await Complaint.updateOne(
+      { _id: complaint._id },
+      {
+        $set: {
+          status: ComplaintStatus.NEEDS_REVIEW,
+          'analysis.stage': AnalysisStage.FAILED,
+        },
+      },
+    );
+
+    await processNextAnalysis(config);
+
+    const updated = await OutboxEvent.findById(
+      event._id,
+    );
+
+    expect(updated!.status).toBe('dispatched');
+
+    expect(
+      await ReviewTask.countDocuments({
+        complaintId: complaint._id,
+        status: 'pending',
+      }),
+    ).toBe(1);
+  });
+
+  it('passes validated environment settings to the worker', () => {
+    const env = loadConfig({
+      MONGO_URI: 'mongodb://localhost:27017/test',
+      JWT_ACCESS_SECRET: 'test-access-secret-12345678',
+      JWT_REFRESH_SECRET: 'test-refresh-secret-12345678',
+      SESSION_VERIFY_SECRET: 'test-session-secret-12345678',
+      SSE_TICKET_SECRET: 'test-sse-ticket-secret-12345678',
+      DUP_HIGH: '0.90',
+      DUP_GREY: '0.70',
+      DUP_RADIUS_M: '250',
+      DUP_WINDOW_DAYS: '45',
+    });
+
+    const workerConfig = buildWorkerConfig(env);
+
+    expect(workerConfig.dupHigh).toBe(0.90);
+    expect(workerConfig.dupGrey).toBe(0.70);
+    expect(workerConfig.dupRadiusM).toBe(250);
+    expect(workerConfig.dupWindowDays).toBe(45);
+
+    expect(() =>
+      buildWorkerConfig({
+        ...env,
+        AI_PROVIDER: 'gemini',
+      }),
+    ).toThrow('not implemented');
+  });
+});
