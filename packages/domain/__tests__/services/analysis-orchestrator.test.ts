@@ -283,19 +283,25 @@ describe('Configurable duplicate thresholds', () => {
         candidate._id,
       );
 
-      if (expected === 'HIGH') {
-        expect(updated!.status).toBe(
-          ComplaintStatus.LINKED_DUPLICATE,
-        );
+     expect(updated!.status).toBe(
+  ComplaintStatus.NEEDS_REVIEW,
+);
 
-        expect(updatedCandidate!.clusterSize).toBe(1);
-      } else {
-        expect(updated!.status).not.toBe(
-          ComplaintStatus.LINKED_DUPLICATE,
-        );
+expect(updatedCandidate!.clusterSize).toBe(0);
 
-        expect(updatedCandidate!.clusterSize).toBe(0);
-      }
+const task = await ReviewTask.findOne({
+  complaintId: complaint._id,
+  status: 'pending',
+});
+
+expect(task).not.toBeNull();
+
+expect(task!.reason).toContain(
+  'Possible duplicate complaint',
+);
+
+expect(task!.evidence.duplicateAnalysis)
+  .toBeDefined();
     },
   );
 });

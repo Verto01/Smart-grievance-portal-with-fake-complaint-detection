@@ -13,11 +13,10 @@ import type { ImageEmbedder } from './embedding';
 import { type AIProvider, type VlmResult, analyzeWithRetry, fallbackVlmResult } from './ai-provider';
 import { findCandidates } from './candidate-search';
 import { scoreCandidates } from './duplicate-scorer';
-import { linkToCluster } from './cluster';
 import { computeTrustScore, type TrustResult } from './trust-scorer';
 import { routeComplaint, type RoutingResult } from './router';
 import { type StorageDriver } from './storage';
-import { simpleTextEmbedding } from './embedding';
+
 
 export interface OrchestratorConfig {
   storage: StorageDriver;
@@ -511,9 +510,7 @@ async function stageDuplicates(
     return;
   }
 
-  // Compute text similarity
-  const targetText = `${complaint.title} ${complaint.description ?? ''}`;
-  simpleTextEmbedding(targetText); // computed for future use
+
 
   // Re-fetch complaint with latest hashes/embeddings
   const freshComplaint = await Complaint.findById(complaint._id).select('+media.embedding');
@@ -522,7 +519,6 @@ async function stageDuplicates(
 const scores = scoreCandidates(
   freshComplaint,
   candidates,
-  0,
   {
     dupHigh: config.dupHigh,
     dupGrey: config.dupGrey,
@@ -530,7 +526,10 @@ const scores = scoreCandidates(
   },
 );
 
-  const best = scores[0];
+  const best =
+  scores.find((score) => score.verdict === 'HIGH') ??
+  scores.find((score) => score.verdict === 'GREY') ??
+  scores[0];
 
   await Complaint.updateOne(
     { _id: complaint._id },
@@ -541,20 +540,16 @@ const scores = scoreCandidates(
           bestScore: best?.score ?? 0,
           bestMatch: best?.candidatePublicId,
           verdict: best?.verdict ?? 'NONE',
-          scores: scores.slice(0, 5).map((s) => ({
-            candidatePublicId: s.candidatePublicId,
-            score: s.score,
-            verdict: s.verdict,
-          })),
+        scores: scores.slice(0, 5).map((s) => ({
+  candidatePublicId: s.candidatePublicId,
+  score: s.score,
+  verdict: s.verdict,
+  breakdown: s.breakdown,
+})),
         },
       },
     },
   );
-
-  // Auto-link if high confidence
-  if (best && best.verdict === 'HIGH') {
-    await linkToCluster(complaint._id, best.candidateId);
-  }
 }
 
 async function stageTrust(
@@ -607,10 +602,20 @@ async function stageRouting(
   ctx.routingResult = routingResult;
 
   // Determine target status based on trust + routing
-  let targetStatus: ComplaintStatus = routingResult.status;
-  if (ctx.trustResult && ctx.trustResult.verdict !== 'PASS') {
-    targetStatus = ComplaintStatus.NEEDS_REVIEW;
-  }
+let targetStatus: ComplaintStatus = routingResult.status;
+
+const duplicateVerdict = fresh.analysis?.dup?.verdict;
+
+const requiresDuplicateReview =
+  duplicateVerdict === 'HIGH' ||
+  duplicateVerdict === 'GREY';
+
+if (
+  requiresDuplicateReview ||
+  (ctx.trustResult && ctx.trustResult.verdict !== 'PASS')
+) {
+  targetStatus = ComplaintStatus.NEEDS_REVIEW;
+}
 
   const updateFields: Record<string, unknown> = {
     wardId: routingResult.wardId,
@@ -646,6 +651,11 @@ async function stageRouting(
   // Create review task if needed
   if (targetStatus === ComplaintStatus.NEEDS_REVIEW) {
     const reasons: string[] = [];
+   if (requiresDuplicateReview) {
+  reasons.push(
+    `Possible duplicate complaint (${duplicateVerdict})`,
+  );
+}
     if (routingResult.needsReviewReason) reasons.push(routingResult.needsReviewReason);
     if (ctx.trustResult?.verdict === 'REVIEW') reasons.push('Trust score requires review');
     if (ctx.trustResult?.verdict === 'REVIEW_HIGH') reasons.push('Trust score critically low');
@@ -663,6 +673,7 @@ async function stageRouting(
         trustScore: ctx.trustResult?.score,
         trustSignals: ctx.trustResult?.signals,
         vlmConfidence: ctx.vlmResult?.confidence,
+        duplicateAnalysis: fresh.analysis?.dup,
       },
       status: 'pending',
     },
