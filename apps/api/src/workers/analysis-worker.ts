@@ -1,11 +1,18 @@
+import path from 'node:path';
+import type { Types } from 'mongoose';
 import {
   Complaint,
   OutboxEvent,
   ReviewTask,
   runAnalysis,
+  LocalDiskDriver,
+  MockProvider,
+  StubEmbedder,
+  fallbackVlmResult,
   type OrchestratorConfig,
 } from '@nagrik-setu/domain';
 import { ComplaintStatus } from '@nagrik-setu/shared';
+import type { Config } from '../config';
 
 const MAX_ATTEMPTS = 3;
 const BASE_RETRY_DELAY_MS = 5000;
@@ -79,9 +86,24 @@ export async function processNextAnalysis(
         complaintId: complaint._id,
       });
 
-      if (!reviewTask) {
-        throw new Error('Manual review task is missing');
-      }
+  if (!reviewTask) {
+  await ReviewTask.updateOne(
+    { complaintId: complaint._id },
+    {
+      $setOnInsert: {
+        complaintId: complaint._id,
+        reason: 'Recovered missing manual review task',
+        evidence: {
+          recovery: true,
+          duplicateAnalysis: complaint.analysis?.dup,
+          trustAnalysis: complaint.analysis?.trust,
+        },
+        status: 'pending',
+      },
+    },
+    { upsert: true },
+  );
+}
     }
 
     await OutboxEvent.updateOne(
@@ -144,4 +166,179 @@ export async function processNextAnalysis(
   }
 
   return true;
+}
+export function buildWorkerConfig(
+  config: Config,
+): OrchestratorConfig {
+  if (config.STORAGE_DRIVER !== 'local') {
+    throw new Error('Worker currently supports local storage only');
+  }
+
+  if (config.AI_PROVIDER !== 'mock') {
+    throw new Error('Configured AI provider is not implemented');
+  }
+
+  if (config.EMBEDDING_PROVIDER !== 'mock') {
+    throw new Error('Configured embedding provider is not implemented');
+  }
+
+  const aiProvider = new MockProvider();
+
+  // Never treat mock AI predictions as reliable evidence.
+  aiProvider.setResponse(fallbackVlmResult());
+
+  return {
+    storage: new LocalDiskDriver(
+      path.resolve(config.STORAGE_PATH || './uploads'),
+    ),
+    aiProvider,
+    embedder: new StubEmbedder(),
+    dupRadiusM: config.DUP_RADIUS_M,
+    dupWindowDays: config.DUP_WINDOW_DAYS,
+    dupHigh: config.DUP_HIGH,
+    dupGrey: config.DUP_GREY,
+  };
+}
+
+export async function repairMissingAnalysisEvents(): Promise<number> {
+  const missing = await Complaint.aggregate<{
+    _id: Types.ObjectId;
+    publicId: string;
+  }>([
+    {
+      $match: {
+        status: {
+          $in: [
+            ComplaintStatus.SUBMITTED,
+            ComplaintStatus.ANALYZING,
+          ],
+        },
+      },
+    },
+    {
+      $lookup: {
+        from: OutboxEvent.collection.name,
+        localField: '_id',
+        foreignField: 'complaintId',
+        pipeline: [
+          { $match: { type: 'COMPLAINT_CREATED' } },
+        ],
+        as: 'analysisEvents',
+      },
+    },
+    {
+      $match: {
+        'analysisEvents.0': { $exists: false },
+      },
+    },
+    { $limit: 100 },
+    { $project: { publicId: 1 } },
+  ]);
+
+  if (missing.length === 0) {
+    return 0;
+  }
+
+  const result = await OutboxEvent.bulkWrite(
+    missing.map((complaint) => ({
+      updateOne: {
+        filter: {
+          type: 'COMPLAINT_CREATED',
+          complaintId: complaint._id,
+        },
+        update: {
+          $setOnInsert: {
+            type: 'COMPLAINT_CREATED',
+            complaintId: complaint._id,
+            payload: {
+              publicId: complaint.publicId,
+            },
+            status: 'pending',
+            attempts: 0,
+            createdAt: new Date(),
+          },
+        },
+        upsert: true,
+      },
+    })),
+    { ordered: false },
+  );
+
+  return result.upsertedCount;
+}
+
+export function startAnalysisWorker(
+  config: OrchestratorConfig,
+  pollMs = 1000,
+) {
+  let stopping = false;
+  let nextRepairAt = 0;
+
+  const done = (async () => {
+    while (!stopping) {
+      let processed = false;
+
+      try {
+        if (Date.now() >= nextRepairAt) {
+          await repairMissingAnalysisEvents();
+          nextRepairAt = Date.now() + 30_000;
+        }
+
+        if (stopping) {
+          break;
+        }
+
+        processed = await processNextAnalysis(config);
+      } catch (err) {
+        console.error('Analysis worker error', err);
+      }
+
+      if (!processed && !stopping) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, pollMs);
+        });
+      }
+    }
+  })();
+
+  return {
+    async stop(): Promise<void> {
+      stopping = true;
+      await done;
+    },
+  };
+}
+
+/**
+ * Operator-only recovery.
+ * All analysis worker processes must be stopped first.
+ */
+export async function recoverAnalysisEvent(
+  eventId: string,
+): Promise<boolean> {
+  if (!/^[a-fA-F0-9]{24}$/.test(eventId)) {
+    throw new Error('Invalid analysis event ID');
+  }
+
+  const result = await OutboxEvent.updateOne(
+    {
+      _id: eventId,
+      type: 'COMPLAINT_CREATED',
+      status: { $in: ['processing', 'failed'] },
+    },
+    {
+      $set: {
+        status: 'pending',
+        attempts: 0,
+      },
+      $unset: {
+        claimedAt: 1,
+        nextAttemptAt: 1,
+        lastError: 1,
+        dispatchedAt: 1,
+      },
+    },
+  );
+
+  return result.modifiedCount === 1;
 }

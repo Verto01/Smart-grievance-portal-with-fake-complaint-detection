@@ -24,7 +24,11 @@ import {
 } from '@nagrik-setu/shared';
 import {
   processNextAnalysis,
+  repairMissingAnalysisEvents,
+  recoverAnalysisEvent,
+  buildWorkerConfig,
 } from '../src/workers/analysis-worker';
+import { loadConfig } from '../src/config';
 
 let mongod: MongoMemoryServer;
 
