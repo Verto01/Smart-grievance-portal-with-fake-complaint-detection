@@ -13,7 +13,26 @@ function genPublicId(): string {
   // 10 character alphanumeric ID: NS-XXXXXXXX
   return 'NS-' + randomBytes(4).toString('hex').toUpperCase();
 }
-
+async function ensureAnalysisEvent(
+  complaint: IComplaint,
+): Promise<void> {
+  await OutboxEvent.updateOne(
+    {
+      type: 'COMPLAINT_CREATED',
+      complaintId: complaint._id,
+    },
+    {
+      $setOnInsert: {
+        type: 'COMPLAINT_CREATED',
+        complaintId: complaint._id,
+        payload: { publicId: complaint.publicId },
+        status: 'pending',
+        attempts: 0,
+      },
+    },
+    { upsert: true },
+  );
+}
 export interface CreateComplaintOpts {
   input: ComplaintCreateInput;
   reporterId: Types.ObjectId | string;
@@ -27,7 +46,16 @@ export async function createComplaint(opts: CreateComplaintOpts): Promise<ICompl
     reporterId,
     idempotencyKey: input.idempotencyKey,
   });
-  if (existing) return existing;
+if (existing) {
+  if (
+    existing.status === ComplaintStatus.SUBMITTED ||
+    existing.status === ComplaintStatus.ANALYZING
+  ) {
+    await ensureAnalysisEvent(existing);
+  }
+
+  return existing;
+}
 
   // Ward lookup
   const [lng, lat] = input.location.coordinates;
@@ -66,13 +94,8 @@ export async function createComplaint(opts: CreateComplaintOpts): Promise<ICompl
     }],
     idempotencyKey: input.idempotencyKey,
   });
-
-  // Outbox event for the analysis pipeline
-  await OutboxEvent.create({
-    type: 'COMPLAINT_CREATED',
-    complaintId: complaint._id,
-    payload: { publicId: complaint.publicId },
-  });
+// Ensure a single analysis event exists.
+await ensureAnalysisEvent(complaint);
 
   return complaint;
 }

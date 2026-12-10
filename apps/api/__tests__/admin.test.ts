@@ -6,8 +6,14 @@ import jwt from 'jsonwebtoken';
 import { randomUUID } from 'node:crypto';
 import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
-import { User, AuditLog, Department } from '@nagrik-setu/domain';
-import { Role } from '@nagrik-setu/shared';
+import {
+  User,
+  AuditLog,
+  Department,
+  Complaint,
+  ReviewTask,
+} from '@nagrik-setu/domain';
+import { Role, ComplaintStatus } from '@nagrik-setu/shared';
 
 let mongod: MongoMemoryServer;
 let app: ReturnType<typeof createApp>;
@@ -171,5 +177,100 @@ describe('Admin CRUD API', () => {
     expect(csvRes.headers['content-type']).toContain('text/csv');
     expect(csvRes.text).toContain('NS-ANALYTICS-1');
     expect(csvRes.text).toContain('WATER');
+  });
+});
+
+describe('Review decision protection', () => {
+  it('rejects repeated decisions and preserves the original merge', async () => {
+    const cookies = await loginAsRole(
+      Role.REVIEWER,
+      'reviewer@test.com',
+    );
+
+    const head = await Complaint.create({
+      publicId: 'NS-REVIEW-HEAD',
+      reporterId: new mongoose.Types.ObjectId(),
+      title: 'Original road complaint',
+      location: {
+        type: 'Point',
+        coordinates: [76.7794, 30.7333],
+      },
+      status: ComplaintStatus.ROUTED,
+      clusterSize: 0,
+      idempotencyKey: 'review-head-key',
+    });
+
+    const duplicate = await Complaint.create({
+      publicId: 'NS-REVIEW-DUP',
+      reporterId: new mongoose.Types.ObjectId(),
+      title: 'Duplicate road complaint',
+      location: {
+        type: 'Point',
+        coordinates: [76.7794, 30.7333],
+      },
+      status: ComplaintStatus.NEEDS_REVIEW,
+      idempotencyKey: 'review-duplicate-key',
+    });
+
+    const task = await ReviewTask.create({
+      complaintId: duplicate._id,
+      reason: 'Possible duplicate',
+      status: 'pending',
+    });
+
+    const endpoint = `/admin/review-tasks/${task._id}/decide`;
+
+    const decision = {
+      action: 'MERGE',
+      reason: 'Confirmed duplicate',
+      mergeTargetId: head._id.toString(),
+    };
+
+    const first = await request(app)
+      .post(endpoint)
+      .set('Cookie', cookies)
+      .send(decision);
+
+    expect(first.status).toBe(200);
+    expect(first.body.task.status).toBe('resolved');
+
+    const repeated = await request(app)
+      .post(endpoint)
+      .set('Cookie', cookies)
+      .send(decision);
+
+    expect(repeated.status).toBe(409);
+    expect(repeated.body.error.code).toBe('CONFLICT');
+
+    const differentDecision = await request(app)
+      .post(endpoint)
+      .set('Cookie', cookies)
+      .send({
+        action: 'REJECT',
+        reason: 'Attempt to change decision',
+      });
+
+    expect(differentDecision.status).toBe(409);
+
+    const updatedHead = await Complaint.findById(head._id);
+    const updatedDuplicate = await Complaint.findById(duplicate._id);
+    const updatedTask = await ReviewTask.findById(task._id);
+
+    expect(updatedHead!.clusterSize).toBe(1);
+
+    expect(updatedDuplicate!.status).toBe(
+      ComplaintStatus.LINKED_DUPLICATE,
+    );
+
+    expect(updatedTask!.resolution).toBe(
+      'MERGE: Confirmed duplicate',
+    );
+
+    const auditCount = await AuditLog.countDocuments({
+      entityId: duplicate._id,
+      action: { $in: ['REVIEW_MERGE', 'REVIEW_REJECT'] },
+    });
+
+    expect(auditCount).toBe(1);
   });
 });

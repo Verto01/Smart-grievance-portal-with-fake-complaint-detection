@@ -3,13 +3,19 @@ import { z } from 'zod';
 import { ComplaintStatus, Role, MediaSource } from '@nagrik-setu/shared';
 import {
   Complaint,
+  User,
   transition,
   haversineDistance,
   coordsToLatLng,
+  type IComplaint,
 } from '@nagrik-setu/domain';
 import { parseCookies, requireAuth, requireRole } from '../middleware/auth';
 
 export const officerRouter = Router();
+const complaintIdSchema = z.string().regex(
+  /^[a-fA-F0-9]{24}$/,
+  'Invalid complaint ID',
+);
 
 const officerAuth = [
   parseCookies,
@@ -22,7 +28,39 @@ const staffReadAuth = [
   requireAuth,
   requireRole(Role.OFFICER, Role.REVIEWER, Role.DEPT_ADMIN),
 ] as const;
+async function canManageComplaint(
+  complaint: IComplaint,
+  actorId: string,
+  actorRole: Role,
+  allowClaim = false,
+): Promise<boolean> {
+  const actor = await User.findById(actorId);
 
+  if (!actor || actor.role !== actorRole) {
+    return false;
+  }
+
+  const sameDepartment = Boolean(
+    actor.departmentId &&
+    complaint.departmentId &&
+    actor.departmentId.toString() ===
+      complaint.departmentId.toString(),
+  );
+
+  if (actorRole === Role.DEPT_ADMIN) {
+    return sameDepartment;
+  }
+
+  if (actorRole === Role.OFFICER) {
+    if (complaint.assigneeId) {
+      return complaint.assigneeId.toString() === actorId;
+    }
+
+    return allowClaim && sameDepartment;
+  }
+
+  return false;
+}
 /**
  * GET /officer/queue
  * Returns open complaints assigned to the officer or in their department,
@@ -62,7 +100,6 @@ officerRouter.get('/officer/queue', ...staffReadAuth, async (req: Request, res: 
 
   res.json({ complaints });
 });
-
 /**
  * POST /complaints/:id/status
  * Transition complaint status with an optional note.
@@ -74,7 +111,8 @@ const statusTransitionSchema = z.object({
 
 officerRouter.post('/complaints/:id/status', ...officerAuth, async (req: Request, res: Response) => {
   const { status, note } = statusTransitionSchema.parse(req.body);
-  const complaint = await Complaint.findById(req.params.id);
+  const complaintId = complaintIdSchema.parse(req.params.id);
+const complaint = await Complaint.findById(complaintId);
 
   if (!complaint) {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Complaint not found' } });
@@ -82,13 +120,17 @@ officerRouter.post('/complaints/:id/status', ...officerAuth, async (req: Request
   }
 
   // Check authorization: must be assigned officer or DEPT_ADMIN or claiming unassigned
-  const isAssigned = complaint.assigneeId?.toString() === req.user!.sub;
-  const isDeptAdmin = req.user!.role === Role.DEPT_ADMIN;
-  const canClaim = !complaint.assigneeId && (req.user!.role === Role.OFFICER || isDeptAdmin);
-
-  if (!isAssigned && !isDeptAdmin && !canClaim) {
+   if (!(await canManageComplaint(
+    complaint,
+    req.user!.sub,
+    req.user!.role as Role,
+    true,
+  ))) {
     res.status(403).json({
-      error: { code: 'FORBIDDEN', message: 'You are not assigned to this complaint' },
+      error: {
+        code: 'FORBIDDEN',
+        message: 'You are not authorized to manage this complaint',
+      },
     });
     return;
   }
@@ -129,13 +171,26 @@ const RESOLVE_RADIUS_M = 200; // default 200 meters
 
 officerRouter.post('/complaints/:id/resolve', ...officerAuth, async (req: Request, res: Response) => {
   const { mediaKey, location, note } = resolveSchema.parse(req.body);
-  const complaint = await Complaint.findById(req.params.id);
+  const complaintId = complaintIdSchema.parse(req.params.id);
+const complaint = await Complaint.findById(complaintId);
 
   if (!complaint) {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Complaint not found' } });
     return;
   }
-
+  if (!(await canManageComplaint(
+    complaint,
+    req.user!.sub,
+    req.user!.role as Role,
+  ))) {
+    res.status(403).json({
+      error: {
+        code: 'FORBIDDEN',
+        message: 'You are not authorized to resolve this complaint',
+      },
+    });
+    return;
+  }
   // Verify distance
   const complaintLocation = coordsToLatLng(complaint.location.coordinates);
   const distance = haversineDistance(complaintLocation, location);

@@ -4,7 +4,10 @@
  * dupScore = 0.35*imageSim' + 0.30*embedSim' + 0.15*textSim + 0.10*distScore + 0.10*sameCat
  */
 import { hammingDistance } from './hashing';
-import { cosineSimilarity } from './embedding';
+import {
+  cosineSimilarity,
+  simpleTextEmbedding,
+} from './embedding';
 import { haversineDistance, coordsToLatLng } from './geo';
 import type { IComplaint, IMedia } from '../models/complaint';
 
@@ -65,21 +68,45 @@ function bestImageSimilarity(mediaA: IMedia[], mediaB: IMedia[]): number {
 /**
  * Compute the best embedding similarity between two sets of media.
  */
-function bestEmbedSimilarity(mediaA: IMedia[], mediaB: IMedia[]): number | null {
-  let bestSim = -1;
-  let hasEmbeddings = false;
+function bestEmbedSimilarity(
+  mediaA: IMedia[],
+  mediaB: IMedia[],
+): number | null {
+  let bestSim: number | null = null;
+
   for (const a of mediaA) {
     if (!a.embedding?.length) continue;
-    hasEmbeddings = true;
+
     for (const b of mediaB) {
       if (!b.embedding?.length) continue;
-      const sim = cosineSimilarity(a.embedding, b.embedding);
-      bestSim = Math.max(bestSim, sim);
+
+      if (a.embedding.length !== b.embedding.length) {
+        continue;
+      }
+
+      if (
+        !a.embedding.every(Number.isFinite) ||
+        !b.embedding.every(Number.isFinite)
+      ) {
+        continue;
+      }
+
+      const similarity = cosineSimilarity(
+        a.embedding,
+        b.embedding,
+      );
+
+      const normalized = Math.max(
+        0,
+        Math.min(1, similarity),
+      );
+
+      bestSim = Math.max(bestSim ?? 0, normalized);
     }
   }
-  return hasEmbeddings && bestSim >= 0 ? bestSim : null;
-}
 
+  return bestSim;
+}
 /**
  * Check for exact SHA-256 matches between two complaints.
  */
@@ -125,8 +152,18 @@ export function scoreCandidate(
   const distScore = Math.max(0, 1 - distance / config.radiusM);
 
   // Category match
-  const sameCat = target.category && candidate.category && target.category === candidate.category ? 1 : 0;
+const targetCategory =
+  target.category ?? target.citizenCategory;
 
+const candidateCategory =
+  candidate.category ?? candidate.citizenCategory;
+
+const sameCat =
+  targetCategory &&
+  candidateCategory &&
+  targetCategory === candidateCategory
+    ? 1
+    : 0;
   // Weighted score
   let score: number;
   const breakdown = {
@@ -182,10 +219,32 @@ export function scoreCandidate(
 export function scoreCandidates(
   target: IComplaint,
   candidates: IComplaint[],
-  textSim: number,
   config?: DuplicateScorerConfig,
 ): DuplicateScore[] {
+  const targetText = simpleTextEmbedding(
+    `${target.title} ${target.description ?? ''}`,
+  );
+
   return candidates
-    .map((c) => scoreCandidate(target, c, textSim, config))
+    .map((candidate) => {
+      const candidateText = simpleTextEmbedding(
+        `${candidate.title} ${candidate.description ?? ''}`,
+      );
+
+      const textSim = Math.max(
+        0,
+        Math.min(
+          1,
+          cosineSimilarity(targetText, candidateText),
+        ),
+      );
+
+      return scoreCandidate(
+        target,
+        candidate,
+        textSim,
+        config,
+      );
+    })
     .sort((a, b) => b.score - a.score);
 }

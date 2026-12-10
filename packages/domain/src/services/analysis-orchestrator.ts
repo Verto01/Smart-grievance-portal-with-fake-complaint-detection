@@ -13,11 +13,10 @@ import type { ImageEmbedder } from './embedding';
 import { type AIProvider, type VlmResult, analyzeWithRetry, fallbackVlmResult } from './ai-provider';
 import { findCandidates } from './candidate-search';
 import { scoreCandidates } from './duplicate-scorer';
-import { linkToCluster } from './cluster';
 import { computeTrustScore, type TrustResult } from './trust-scorer';
 import { routeComplaint, type RoutingResult } from './router';
 import { type StorageDriver } from './storage';
-import { simpleTextEmbedding } from './embedding';
+
 
 export interface OrchestratorConfig {
   storage: StorageDriver;
@@ -25,6 +24,8 @@ export interface OrchestratorConfig {
   embedder: ImageEmbedder;
   dupRadiusM: number;
   dupWindowDays: number;
+  dupHigh: number;
+  dupGrey: number;
 }
 
 const STAGE_ORDER: AnalysisStage[] = [
@@ -74,43 +75,35 @@ async function saveProgress(
 }
 
 /**
- * Run the full analysis pipeline for a complaint.
- * Resumes from the last completed stage on retry.
+  * Interrupted analyses are safely referred to manual review.
  */
 export async function runAnalysis(
   complaintId: string,
   config: OrchestratorConfig,
 ): Promise<void> {
   const complaint = await Complaint.findById(complaintId);
-  if (!complaint) throw new Error(`Complaint ${complaintId} not found`);
 
-  // Transition to ANALYZING if still SUBMITTED
-  if (complaint.status === ComplaintStatus.SUBMITTED) {
-    await Complaint.updateOne(
-      { _id: complaintId },
-      {
-        $set: {
-          status: ComplaintStatus.ANALYZING,
-          'analysis.startedAt': new Date(),
-        },
-        $push: {
-          statusHistory: {
-            from: ComplaintStatus.SUBMITTED,
-            to: ComplaintStatus.ANALYZING,
-            by: complaint.reporterId,
-            at: new Date(),
-            note: 'Analysis pipeline started',
-          },
-        },
-      },
-    );
+  if (!complaint) {
+    throw new Error(`Complaint ${complaintId} not found`);
   }
 
-  // Determine starting stage
   let currentStage = complaint.analysis?.stage;
-  let stage = currentStage ? nextStage(currentStage) : AnalysisStage.INGEST;
 
-  // Context shared across stages
+  // Completed analyses must not be processed again.
+  if (currentStage === AnalysisStage.DONE) {
+    return;
+  }
+
+  // Do not reprocess complaints that have already left analysis.
+  if (
+    complaint.status !== ComplaintStatus.SUBMITTED &&
+    complaint.status !== ComplaintStatus.ANALYZING
+  ) {
+    return;
+  }
+
+  let stage: AnalysisStage | null = AnalysisStage.INGEST;
+
   const ctx: AnalysisContext = {
     complaintId,
     imageBuffers: [],
@@ -122,45 +115,121 @@ export async function runAnalysis(
   };
 
   try {
+    // Recover previously failed records without marking them DONE.
+    if (currentStage === AnalysisStage.FAILED) {
+      throw new Error('Previous analysis failed - manual review required');
+    }
+
+    // Earlier stages depend on context that is not fully persisted.
+    // Do not resume with incomplete evidence.
+    if (currentStage) {
+      throw new Error(
+        `Interrupted analysis at ${currentStage} - manual review required`,
+      );
+    }
+
+    if (complaint.status === ComplaintStatus.SUBMITTED) {
+      await Complaint.updateOne(
+        { _id: complaintId },
+        {
+          $set: {
+            status: ComplaintStatus.ANALYZING,
+            'analysis.startedAt': new Date(),
+          },
+          $push: {
+            statusHistory: {
+              from: ComplaintStatus.SUBMITTED,
+              to: ComplaintStatus.ANALYZING,
+              by: complaint.reporterId,
+              at: new Date(),
+              note: 'Analysis pipeline started',
+            },
+          },
+        },
+      );
+    }
+
     while (stage) {
       await runStage(stage, complaint, ctx, config);
       await saveProgress(complaintId, stage);
+
       currentStage = stage;
       stage = nextStage(stage);
     }
 
-    // Mark as done
     await saveProgress(complaintId, AnalysisStage.DONE, {
       finishedAt: new Date(),
     });
   } catch (err) {
-    // Mark as failed and create a review task
-    await saveProgress(complaintId, AnalysisStage.FAILED, {
-      finishedAt: new Date(),
-    });
+    const message =
+      err instanceof Error ? err.message : String(err);
 
-    await ReviewTask.create({
-      complaintId,
-      reason: `Analysis failed at stage ${currentStage ?? 'INIT'}: ${err instanceof Error ? err.message : 'Unknown error'}`,
-      evidence: { error: err instanceof Error ? err.message : String(err) },
-      status: 'PENDING',
-    });
-
-    // Route manually if we got far enough
     const fresh = await Complaint.findById(complaintId);
-    if (fresh && fresh.status === ComplaintStatus.ANALYZING) {
-      await Complaint.updateOne(
-        { _id: complaintId },
+
+    if (!fresh) {
+      throw err;
+    }
+
+    const isActive =
+      fresh.status === ComplaintStatus.SUBMITTED ||
+      fresh.status === ComplaintStatus.ANALYZING;
+
+    if (
+      isActive ||
+      fresh.status === ComplaintStatus.NEEDS_REVIEW
+    ) {
+      // Preserve an existing pending review task.
+      await ReviewTask.updateOne(
         {
-          $set: { status: ComplaintStatus.NEEDS_REVIEW },
+          complaintId: fresh._id,
+          status: 'pending',
+        },
+        {
+          $setOnInsert: {
+            complaintId: fresh._id,
+            reason: `Analysis failed: ${message}`,
+            evidence: {
+              error: message,
+              lastCompletedStage: currentStage ?? 'INIT',
+            },
+            status: 'pending',
+          },
+        },
+        { upsert: true },
+      );
+    }
+
+    if (isActive) {
+      await Complaint.updateOne(
+        {
+          _id: complaintId,
+          status: fresh.status,
+        },
+        {
+          $set: {
+            status: ComplaintStatus.NEEDS_REVIEW,
+            'analysis.stage': AnalysisStage.FAILED,
+            'analysis.finishedAt': new Date(),
+          },
           $push: {
             statusHistory: {
-              from: ComplaintStatus.ANALYZING,
+              from: fresh.status,
               to: ComplaintStatus.NEEDS_REVIEW,
-              by: complaint.reporterId,
+              by: fresh.reporterId,
               at: new Date(),
               note: 'Analysis failed - sent to manual review',
             },
+          },
+        },
+      );
+    } else {
+      // Preserve complaint decisions already made by the pipeline.
+      await Complaint.updateOne(
+        { _id: complaintId, status: fresh.status },
+        {
+          $set: {
+            'analysis.stage': AnalysisStage.FAILED,
+            'analysis.finishedAt': new Date(),
           },
         },
       );
@@ -441,22 +510,26 @@ async function stageDuplicates(
     return;
   }
 
-  // Compute text similarity
-  const targetText = `${complaint.title} ${complaint.description ?? ''}`;
-  simpleTextEmbedding(targetText); // computed for future use
+
 
   // Re-fetch complaint with latest hashes/embeddings
   const freshComplaint = await Complaint.findById(complaint._id).select('+media.embedding');
   if (!freshComplaint) return;
 
-  const scores = scoreCandidates(
-    freshComplaint,
-    candidates,
-    0, // Text sim computed per-candidate below
-    { dupHigh: config.dupRadiusM > 0 ? 0.82 : 0.82, dupGrey: 0.65, radiusM: config.dupRadiusM },
-  );
+const scores = scoreCandidates(
+  freshComplaint,
+  candidates,
+  {
+    dupHigh: config.dupHigh,
+    dupGrey: config.dupGrey,
+    radiusM: config.dupRadiusM,
+  },
+);
 
-  const best = scores[0];
+  const best =
+  scores.find((score) => score.verdict === 'HIGH') ??
+  scores.find((score) => score.verdict === 'GREY') ??
+  scores[0];
 
   await Complaint.updateOne(
     { _id: complaint._id },
@@ -467,20 +540,16 @@ async function stageDuplicates(
           bestScore: best?.score ?? 0,
           bestMatch: best?.candidatePublicId,
           verdict: best?.verdict ?? 'NONE',
-          scores: scores.slice(0, 5).map((s) => ({
-            candidatePublicId: s.candidatePublicId,
-            score: s.score,
-            verdict: s.verdict,
-          })),
+        scores: scores.slice(0, 5).map((s) => ({
+  candidatePublicId: s.candidatePublicId,
+  score: s.score,
+  verdict: s.verdict,
+  breakdown: s.breakdown,
+})),
         },
       },
     },
   );
-
-  // Auto-link if high confidence
-  if (best && best.verdict === 'HIGH') {
-    await linkToCluster(complaint._id, best.candidateId);
-  }
 }
 
 async function stageTrust(
@@ -533,10 +602,20 @@ async function stageRouting(
   ctx.routingResult = routingResult;
 
   // Determine target status based on trust + routing
-  let targetStatus: ComplaintStatus = routingResult.status;
-  if (ctx.trustResult && ctx.trustResult.verdict !== 'PASS') {
-    targetStatus = ComplaintStatus.NEEDS_REVIEW;
-  }
+let targetStatus: ComplaintStatus = routingResult.status;
+
+const duplicateVerdict = fresh.analysis?.dup?.verdict;
+
+const requiresDuplicateReview =
+  duplicateVerdict === 'HIGH' ||
+  duplicateVerdict === 'GREY';
+
+if (
+  requiresDuplicateReview ||
+  (ctx.trustResult && ctx.trustResult.verdict !== 'PASS')
+) {
+  targetStatus = ComplaintStatus.NEEDS_REVIEW;
+}
 
   const updateFields: Record<string, unknown> = {
     wardId: routingResult.wardId,
@@ -572,19 +651,34 @@ async function stageRouting(
   // Create review task if needed
   if (targetStatus === ComplaintStatus.NEEDS_REVIEW) {
     const reasons: string[] = [];
+   if (requiresDuplicateReview) {
+  reasons.push(
+    `Possible duplicate complaint (${duplicateVerdict})`,
+  );
+}
     if (routingResult.needsReviewReason) reasons.push(routingResult.needsReviewReason);
     if (ctx.trustResult?.verdict === 'REVIEW') reasons.push('Trust score requires review');
     if (ctx.trustResult?.verdict === 'REVIEW_HIGH') reasons.push('Trust score critically low');
 
-    await ReviewTask.create({
+   await ReviewTask.updateOne(
+  {
+    complaintId: complaint._id,
+    status: 'pending',
+  },
+  {
+    $setOnInsert: {
       complaintId: complaint._id,
-      reason: reasons.join('; '),
+      reason: reasons.join('; ') || 'Manual review required',
       evidence: {
         trustScore: ctx.trustResult?.score,
         trustSignals: ctx.trustResult?.signals,
         vlmConfidence: ctx.vlmResult?.confidence,
+        duplicateAnalysis: fresh.analysis?.dup,
       },
-      status: 'PENDING',
-    });
+      status: 'pending',
+    },
+  },
+  { upsert: true },
+);
   }
 }

@@ -26,19 +26,34 @@ const envSchema = z.object({
   AI_API_KEY: z.string().optional(),
   EMBEDDING_PROVIDER: z.enum(['mock', 'clip', 'remote', 'caption']).default('mock'),
 
-  RUN_WORKER: z.coerce.boolean().default(true),
+RUN_WORKER: z
+  .enum(['true', 'false', '1', '0'])
+  .default('false')
+  .transform((value) => value === 'true' || value === '1'),
 
-  DUP_RADIUS_M: z.coerce.number().default(Defaults.DUP_RADIUS_M),
-  DUP_WINDOW_DAYS: z.coerce.number().default(Defaults.DUP_WINDOW_DAYS),
-  DUP_HIGH: z.coerce.number().default(Defaults.DUP_HIGH),
-  DUP_GREY: z.coerce.number().default(Defaults.DUP_GREY),
+DUP_RADIUS_M: z.coerce.number().finite().positive()
+  .default(Defaults.DUP_RADIUS_M),
 
+DUP_WINDOW_DAYS: z.coerce.number().int().positive()
+  .default(Defaults.DUP_WINDOW_DAYS),
+
+DUP_HIGH: z.coerce.number().positive().max(1)
+  .default(Defaults.DUP_HIGH),
+
+DUP_GREY: z.coerce.number().positive().max(1)
+  .default(Defaults.DUP_GREY),
   TRUST_PASS: z.coerce.number().default(Defaults.TRUST_PASS),
   TRUST_REVIEW: z.coerce.number().default(Defaults.TRUST_REVIEW),
   RESOLVE_RADIUS_M: z.coerce.number().default(Defaults.RESOLVE_RADIUS_M),
 
   SENTRY_DSN: z.string().optional(),
-});
+}).refine(
+  (env) => env.DUP_GREY < env.DUP_HIGH,
+  {
+    message: 'DUP_GREY must be less than DUP_HIGH',
+    path: ['DUP_GREY'],
+  },
+);
 
 export type Config = z.infer<typeof envSchema>;
 

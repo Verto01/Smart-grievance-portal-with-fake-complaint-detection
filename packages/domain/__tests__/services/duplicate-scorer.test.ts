@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { scoreCandidate, type DuplicateScorerConfig } from '../../src/services/duplicate-scorer';
+import {
+  scoreCandidate,
+  scoreCandidates,
+  type DuplicateScorerConfig,
+} from '../../src/services/duplicate-scorer';
 import type { IComplaint, IMedia } from '../../src/models/complaint';
 import { Types } from 'mongoose';
 
@@ -104,5 +108,80 @@ describe('duplicate-scorer', () => {
     // Visual component is 0, so geo proximity alone cannot reach DUP_HIGH
     expect(result.score).toBeLessThan(config.dupHigh);
     expect(result.verdict).not.toBe('HIGH');
+  });
+});
+describe('Duplicate similarity improvements', () => {
+  it('computes text similarity separately for each candidate', () => {
+    const target = mockComplaint({
+      title: 'Broken street light',
+    });
+
+    const similar = mockComplaint({
+      title: 'Broken street light',
+    });
+
+    const different = mockComplaint({
+      title: 'Garbage collection delayed',
+    });
+
+    const scores = scoreCandidates(
+      target,
+      [similar, different],
+    );
+
+    const similarScore = scores.find(
+      (s) => s.candidateId === similar._id.toString(),
+    );
+
+    const differentScore = scores.find(
+      (s) => s.candidateId === different._id.toString(),
+    );
+
+    expect(similarScore!.breakdown.textSim).toBeCloseTo(1);
+
+    expect(similarScore!.breakdown.textSim)
+      .toBeGreaterThan(differentScore!.breakdown.textSim);
+
+    expect(similarScore!.score)
+      .toBeGreaterThan(differentScore!.score);
+  });
+
+  it('ignores incompatible embedding dimensions', () => {
+    const target = mockComplaint({
+      media: [mockMedia({ embedding: [1, 0, 0] })],
+    });
+
+    const candidate = mockComplaint({
+      media: [mockMedia({ embedding: [1, 0] })],
+    });
+
+    const result = scoreCandidate(
+      target,
+      candidate,
+      0.5,
+    );
+
+    expect(Number.isFinite(result.score)).toBe(true);
+    expect(result.breakdown.embedSim).toBe(0);
+  });
+
+  it('uses citizen category when final category is missing', () => {
+    const target = mockComplaint({
+      category: undefined,
+      citizenCategory: 'ROADS',
+    });
+
+    const candidate = mockComplaint({
+      category: undefined,
+      citizenCategory: 'ROADS',
+    });
+
+    const result = scoreCandidate(
+      target,
+      candidate,
+      0.5,
+    );
+
+    expect(result.breakdown.sameCat).toBe(1);
   });
 });

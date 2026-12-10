@@ -46,3 +46,35 @@ describe('error format', () => {
     expect(res.body.error.requestId.length).toBeGreaterThan(0);
   });
 });
+
+describe('POST /health/seed', () => {
+  it('does not expose database seeding publicly', async () => {
+    const res = await request(app).post('/health/seed');
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('NOT_FOUND');
+  });
+});
+
+describe('Invalid request bodies', () => {
+  it('returns 400 for malformed JSON', async () => {
+    const res = await request(app)
+      .post('/auth/login')
+      .set('Content-Type', 'application/json')
+      .send('{"email":');
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('BAD_REQUEST');
+    expect(res.body.error.requestId).toBeDefined();
+  });
+
+  it('returns 413 for oversized JSON', async () => {
+    const res = await request(app)
+      .post('/auth/login')
+      .send({ data: 'x'.repeat(1024 * 1024) });
+
+    expect(res.status).toBe(413);
+    expect(res.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+    expect(res.body.error.requestId).toBeDefined();
+  });
+});
